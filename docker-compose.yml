@@ -1,0 +1,24 @@
+services:
+  api:
+    build: .
+    container_name: rehearsal-api
+    ports:
+      - "8000:8000"
+    environment:
+      REHEARSAL_DB: /data/rehearsal.db
+    volumes:
+      - rehearsal-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health').read()"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  rehearsal-data:
