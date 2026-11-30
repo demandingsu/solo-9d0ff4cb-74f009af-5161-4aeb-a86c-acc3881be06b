@@ -20,6 +20,7 @@ from .domain import (
     NormalizedScore,
     build_performance,
     canonical_json,
+    find_contiguous_sublist,
     normalize_definition,
     occurrence_id,
     occurrence_map,
@@ -79,12 +80,45 @@ CREATE TABLE IF NOT EXISTS submissions (
     created_at        TEXT NOT NULL
 );
 
+-- 指挥圈定的连奏补练段：按圈定时的谱版本（revision）与首尾展开步号登记，
+-- 同时固化两端的 occurrence_id，改谱后用它在当前谱中找回原来的经过。
+CREATE TABLE IF NOT EXISTS legato_segments (
+    id                  TEXT PRIMARY KEY,
+    score_id            TEXT NOT NULL REFERENCES scores(id) ON DELETE CASCADE,
+    revision            INTEGER NOT NULL,
+    start_step          INTEGER NOT NULL,
+    end_step            INTEGER NOT NULL,
+    start_occurrence_id TEXT NOT NULL,
+    end_occurrence_id   TEXT NOT NULL,
+    note                TEXT,
+    created_at          TEXT NOT NULL
+);
+
+-- 每次实练：登记实际用的谱版本与走过的首尾步号；喊停步号可事后补记。
+CREATE TABLE IF NOT EXISTS practice_runs (
+    id                 TEXT PRIMARY KEY,
+    score_id           TEXT NOT NULL REFERENCES scores(id) ON DELETE CASCADE,
+    run_number         INTEGER NOT NULL,
+    revision           INTEGER NOT NULL,
+    first_step         INTEGER NOT NULL,
+    last_step          INTEGER NOT NULL,
+    stop_after_step    INTEGER,
+    note               TEXT,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    UNIQUE (score_id, run_number)
+);
+
 CREATE INDEX IF NOT EXISTS idx_annotations_score
     ON annotations(score_id);
 CREATE INDEX IF NOT EXISTS idx_removed_score
     ON removed_annotations(score_id, removed_revision);
 CREATE INDEX IF NOT EXISTS idx_revisions_score
     ON revisions(score_id, revision);
+CREATE INDEX IF NOT EXISTS idx_legato_segments_score
+    ON legato_segments(score_id);
+CREATE INDEX IF NOT EXISTS idx_practice_runs_score
+    ON practice_runs(score_id);
 """
 
 _initialized: set[str] = set()
@@ -130,6 +164,28 @@ def transaction(path: str | Path) -> Iterator[sqlite3.Connection]:
     conn = connect(path)
     try:
         conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+@contextmanager
+def read_snapshot(path: str | Path) -> Iterator[sqlite3.Connection]:
+    """Pin one read transaction so a whole answer sees one point-in-time view.
+
+    The checklist must judge every segment against the *same* current score
+    revision and the *same* set of practice runs, even when rescoring and
+    stop-note edits interleave with queries.  SQLite's deferred read
+    transaction holds a snapshot from its first read for its whole life.
+    """
+
+    conn = connect(path)
+    try:
+        conn.execute("BEGIN")
         yield conn
         conn.execute("COMMIT")
     except BaseException:
@@ -701,10 +757,373 @@ def submit_annotations(
         }
 
 
+def _revision_steps(
+    conn: sqlite3.Connection, score_id: str, revision: int
+) -> list[dict[str, Any]]:
+    """Expand one immutable revision snapshot into ordered performance steps."""
+
+    revision_row = _load_revision(conn, score_id, revision)
+    score = normalize_definition(json.loads(revision_row["definition"]))
+    return build_performance(
+        score,
+        score_id=score_id,
+        revision=revision,
+        is_current=False,
+    )["steps"]
+
+
+def _row_to_segment(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "score_id": row["score_id"],
+        "revision": row["revision"],
+        "start_step": row["start_step"],
+        "end_step": row["end_step"],
+        "start_occurrence_id": row["start_occurrence_id"],
+        "end_occurrence_id": row["end_occurrence_id"],
+        "note": row["note"],
+        "created_at": row["created_at"],
+    }
+
+
+def _row_to_run(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "score_id": row["score_id"],
+        "run_number": row["run_number"],
+        "revision": row["revision"],
+        "first_step": row["first_step"],
+        "last_step": row["last_step"],
+        "stop_after_step": row["stop_after_step"],
+        "note": row["note"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def create_legato_segment(
+    path: str | Path,
+    score_id: str,
+    start_step: int,
+    end_step: int,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Circle a legato segment by step range on the *current* revision.
+
+    Both boundary step numbers are validated on the current score and their
+    occurrence ids are frozen, so later edits can be reconciled by identity
+    rather than by ordinal position.
+    """
+
+    with transaction(path) as conn:
+        score_row = _load_score(conn, score_id)
+        revision = score_row["current_revision"]
+        steps = _revision_steps(conn, score_id, revision)
+        total = len(steps)
+        if start_step < 1 or start_step > total:
+            raise ValueError(f"start_step 必须在 1..{total} 之间")
+        if end_step < 1 or end_step > total:
+            raise ValueError(f"end_step 必须在 1..{total} 之间")
+        if start_step > end_step:
+            raise ValueError("start_step 不能晚于 end_step（首尾倒置）")
+
+        segment_id = new_id()
+        stamp = now()
+        conn.execute(
+            "INSERT INTO legato_segments"
+            " (id, score_id, revision, start_step, end_step,"
+            "  start_occurrence_id, end_occurrence_id, note, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                segment_id,
+                score_id,
+                revision,
+                start_step,
+                end_step,
+                steps[start_step - 1]["occurrence_id"],
+                steps[end_step - 1]["occurrence_id"],
+                note,
+                stamp,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM legato_segments WHERE id = ?", (segment_id,)
+        ).fetchone()
+        return _row_to_segment(row)
+
+
+def list_legato_segments(path: str | Path, score_id: str) -> dict[str, Any]:
+    conn = connect(path)
+    try:
+        _load_score(conn, score_id)
+        rows = conn.execute(
+            "SELECT * FROM legato_segments WHERE score_id = ?"
+            " ORDER BY created_at, id",
+            (score_id,),
+        ).fetchall()
+        return {
+            "score_id": score_id,
+            "count": len(rows),
+            "segments": [_row_to_segment(row) for row in rows],
+        }
+    finally:
+        conn.close()
+
+
+def create_practice_run(
+    path: str | Path,
+    score_id: str,
+    revision: int,
+    first_step: int,
+    last_step: int,
+    note: str | None = None,
+    stop_after_step: int | None = None,
+) -> dict[str, Any]:
+    """Register one actual run: which revision was played and which steps it
+    actually walked (first/last).  The stop note may be supplied now or later.
+    """
+
+    with transaction(path) as conn:
+        _load_score(conn, score_id)
+        steps = _revision_steps(conn, score_id, revision)
+        total = len(steps)
+        if first_step < 1 or first_step > total:
+            raise ValueError(f"first_step 必须在 1..{total} 之间")
+        if last_step < 1 or last_step > total:
+            raise ValueError(f"last_step 必须在 1..{total} 之间")
+        if first_step > last_step:
+            raise ValueError("first_step 不能晚于 last_step")
+        if stop_after_step is not None:
+            if stop_after_step < 1 or stop_after_step > total:
+                raise ValueError(f"stop_after_step 必须在 1..{total} 之间")
+
+        next_number = conn.execute(
+            "SELECT COALESCE(MAX(run_number), 0) + 1 AS n"
+            " FROM practice_runs WHERE score_id = ?",
+            (score_id,),
+        ).fetchone()["n"]
+        run_id = new_id()
+        stamp = now()
+        conn.execute(
+            "INSERT INTO practice_runs"
+            " (id, score_id, run_number, revision, first_step, last_step,"
+            "  stop_after_step, note, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                run_id,
+                score_id,
+                next_number,
+                revision,
+                first_step,
+                last_step,
+                stop_after_step,
+                note,
+                stamp,
+                stamp,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM practice_runs WHERE id = ?", (run_id,)
+        ).fetchone()
+        return _row_to_run(row)
+
+
+def list_practice_runs(path: str | Path, score_id: str) -> dict[str, Any]:
+    conn = connect(path)
+    try:
+        _load_score(conn, score_id)
+        rows = conn.execute(
+            "SELECT * FROM practice_runs WHERE score_id = ?"
+            " ORDER BY run_number",
+            (score_id,),
+        ).fetchall()
+        return {
+            "score_id": score_id,
+            "count": len(rows),
+            "runs": [_row_to_run(row) for row in rows],
+        }
+    finally:
+        conn.close()
+
+
+def update_practice_run_stop(
+    path: str | Path,
+    score_id: str,
+    run_id: str,
+    stop_after_step: int | None,
+) -> dict[str, Any]:
+    """Backfill (or clear) the step after which the conductor called a halt."""
+
+    with transaction(path) as conn:
+        _load_score(conn, score_id)
+        row = conn.execute(
+            "SELECT * FROM practice_runs WHERE id = ? AND score_id = ?",
+            (run_id, score_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError(run_id)
+        total = len(_revision_steps(conn, score_id, row["revision"]))
+        if stop_after_step is not None and not (
+            1 <= stop_after_step <= total
+        ):
+            raise ValueError(f"stop_after_step 必须在 1..{total} 之间")
+        stamp = now()
+        conn.execute(
+            "UPDATE practice_runs SET stop_after_step = ?, updated_at = ?"
+            " WHERE id = ?",
+            (stop_after_step, stamp, run_id),
+        )
+        return _row_to_run(
+            conn.execute(
+                "SELECT * FROM practice_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        )
+
+
+def _run_played_ids(
+    run: dict[str, Any], steps_by_revision: dict[int, list[dict[str, Any]]]
+) -> list[str]:
+    """Occurrence ids this run actually played in order, honoring the halt.
+
+    A halt recorded after step S truncates the run at S: nothing beyond S was
+    really played, so a segment reaching past S can never be covered by it.
+    """
+
+    steps = steps_by_revision[run["revision"]]
+    last = run["last_step"]
+    if run["stop_after_step"] is not None:
+        last = min(last, run["stop_after_step"])
+    return [s["occurrence_id"] for s in steps[run["first_step"] - 1 : last]]
+
+
+def legato_checklist(path: str | Path, score_id: str) -> dict[str, Any]:
+    """Judge every circled segment against one point-in-time snapshot.
+
+    Reconciliation rules:
+      * the segment's frozen boundary occurrences must both still exist in the
+        current score, otherwise it is "needs_reselect"
+        (missing start / missing end / inverted after re-resolution);
+      * otherwise one single run must cover the whole segment as a contiguous
+        slice of the steps it really played (no halt inside the segment, every
+        step matching measure id and full section/pass chains);
+      * two runs are never stitched; a passing item carries the run number.
+    """
+
+    with read_snapshot(path) as conn:
+        score_row = _load_score(conn, score_id)
+        current_revision = score_row["current_revision"]
+        current_steps = _revision_steps(conn, score_id, current_revision)
+        current_index: dict[str, int] = {
+            step["occurrence_id"]: idx
+            for idx, step in enumerate(current_steps)
+        }
+
+        segment_rows = conn.execute(
+            "SELECT * FROM legato_segments WHERE score_id = ?"
+            " ORDER BY created_at, id",
+            (score_id,),
+        ).fetchall()
+        run_rows = conn.execute(
+            "SELECT * FROM practice_runs WHERE score_id = ? ORDER BY run_number",
+            (score_id,),
+        ).fetchall()
+
+        needed_revisions = {current_revision}
+        needed_revisions.update(run["revision"] for run in run_rows)
+        steps_by_revision = {
+            rev: _revision_steps(conn, score_id, rev)
+            for rev in needed_revisions
+        }
+        runs = [_row_to_run(row) for row in run_rows]
+        run_played = {
+            run["id"]: _run_played_ids(run, steps_by_revision) for run in runs
+        }
+
+        items: list[dict[str, Any]] = []
+        for row in segment_rows:
+            segment = _row_to_segment(row)
+            start_pos = current_index.get(segment["start_occurrence_id"])
+            end_pos = current_index.get(segment["end_occurrence_id"])
+
+            item: dict[str, Any] = {
+                "segment_id": segment["id"],
+                "circled_revision": segment["revision"],
+                "start_step": segment["start_step"],
+                "end_step": segment["end_step"],
+                "start_occurrence_id": segment["start_occurrence_id"],
+                "end_occurrence_id": segment["end_occurrence_id"],
+                "note": segment["note"],
+                "created_at": segment["created_at"],
+            }
+
+            if start_pos is None:
+                item["status"] = "needs_reselect"
+                item["reason"] = "start_occurrence_not_in_current_score"
+                items.append(item)
+                continue
+            if end_pos is None:
+                item["status"] = "needs_reselect"
+                item["reason"] = "end_occurrence_not_in_current_score"
+                items.append(item)
+                continue
+            if start_pos > end_pos:
+                item["status"] = "needs_reselect"
+                item["reason"] = "endpoints_inverted_in_current_score"
+                item["current_start_index"] = start_pos + 1
+                item["current_end_index"] = end_pos + 1
+                items.append(item)
+                continue
+
+            segment_ids = [
+                s["occurrence_id"]
+                for s in current_steps[start_pos : end_pos + 1]
+            ]
+            matched: dict[str, Any] | None = None
+            for run in runs:
+                played = run_played[run["id"]]
+                hit = find_contiguous_sublist(played, segment_ids)
+                if hit is None:
+                    continue
+                # The matched slice must contain no halt between its steps.
+                # _run_played_ids already truncates at the halt, so a full
+                # contiguous match here guarantees the halt was not inside.
+                matched = {
+                    "run_id": run["id"],
+                    "run_number": run["run_number"],
+                    "run_revision": run["revision"],
+                    "played_start_index": hit + 1,
+                    "played_end_index": hit + len(segment_ids),
+                }
+                break
+
+            if matched is not None:
+                item["status"] = "passed"
+                item["reason"] = None
+                item["matched_run"] = matched
+            else:
+                item["status"] = "needs_practice"
+                item["reason"] = "no_single_run_covered_full_segment"
+            items.append(item)
+
+        counts = {"passed": 0, "needs_practice": 0, "needs_reselect": 0}
+        for item in items:
+            counts[item["status"]] += 1
+
+        return {
+            "score_id": score_id,
+            "current_revision": current_revision,
+            "segments_total": len(items),
+            "counts": counts,
+            "items": items,
+        }
+
+
 def reset_all(path: str | Path) -> None:
     """Delete every score and its dependent rows (demo reset)."""
 
     with transaction(path) as conn:
+        conn.execute("DELETE FROM practice_runs")
+        conn.execute("DELETE FROM legato_segments")
         conn.execute("DELETE FROM submissions")
         conn.execute("DELETE FROM removed_annotations")
         conn.execute("DELETE FROM annotations")
@@ -769,5 +1188,20 @@ def seed_demo(path: str | Path) -> dict[str, Any]:
                  "label": "B 段（内层）"},
             ],
         ),
+    )
+
+    # Legato demo on revision 2 (26 expanded steps).
+    # Segment on steps 2..9: run 1 plays steps 1..9 without halting -> passed.
+    create_legato_segment(path, score_id, 2, 9, note="连奏段一：A 段第一遍")
+    # Segment on steps 12..15: run 2 starts there but is halted after step 13,
+    # so no single run covers the whole segment -> needs practice.
+    create_legato_segment(path, score_id, 12, 15, note="连奏段二：外段第二遍的内层入口")
+    create_practice_run(
+        path, score_id, revision=2, first_step=1, last_step=9,
+        note="第一次合练，从头走到 A 段第一遍结束",
+    )
+    create_practice_run(
+        path, score_id, revision=2, first_step=12, last_step=15,
+        stop_after_step=13, note="第二次合练，m5 之后喊停",
     )
     return score_detail(path, score_id)

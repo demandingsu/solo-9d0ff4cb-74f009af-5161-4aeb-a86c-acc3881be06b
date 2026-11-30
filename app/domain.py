@@ -402,6 +402,30 @@ def occurrence_map(score: NormalizedScore) -> dict[str, dict[str, Any]]:
     return result
 
 
+def find_contiguous_sublist(
+    haystack: list[str], needle: list[str]
+) -> int | None:
+    """Return the start index of ``needle`` as one contiguous slice of
+    ``haystack`` (indices into the haystack), or ``None`` when it does not
+    appear without gaps.
+
+    Used to decide whether one practice run really covered a whole circled
+    segment in order: every step of the segment must appear as a consecutive
+    part of what that single run played.  Two separate runs can never be
+    stitched together because this only looks inside one run's step list.
+    """
+
+    if not needle:
+        return None
+    span = len(needle)
+    if span > len(haystack):
+        return None
+    for start in range(0, len(haystack) - span + 1):
+        if haystack[start : start + span] == needle:
+            return start
+    return None
+
+
 def build_performance(
     score: NormalizedScore,
     *,

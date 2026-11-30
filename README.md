@@ -19,6 +19,25 @@ FastAPI + SQLite 服务：接收小节清单与带编号的反复段，展开演
 | SQLite 保存谱与批注 | 谱每次修改写入不可变 `revisions` 快照；批注表 + 移除台账 + 提交审计表 |
 | Docker Compose + `/docs` | `Dockerfile`、`docker-compose.yml`，首次启动自动 seed 演示谱，Swagger 在 `http://localhost:8000/docs` |
 
+## 连奏补练（legato）
+
+乐句分开练过、合奏接不上时，指挥圈定要连奏的段，再用每次实练记录判定是否真正跑通。
+
+### 数据与规则
+
+| 概念 | 实现 |
+| --- | --- |
+| 圈定连奏段 | `POST /scores/{id}/legato-segments`，按**当前谱版本**与首尾展开步号（1 起）登记；同时固化两端的 `occurrence_id`，改谱后凭身份而非序号找回 |
+| 登记实练 | `POST /scores/{id}/practice-runs`，记录实际用的谱版本 `revision` 与实际走过的 `first_step/last_step`；自动编号（实练号） |
+| 事后补记喊停 | `PATCH /scores/{id}/practice-runs/{run_id}`，补 `stop_after_step`（可传 `null` 清除）。喊停后该步之后视为没真正走过 |
+| 待重选 | 清单按**当前谱**找回原来圈定的首尾经过：任一端找不到（`start/end_occurrence_not_in_current_score`）或两端当前位置前后倒置（`endpoints_inverted_in_current_score`）即标 `needs_reselect` |
+| 跑通 | 其余各段须有**同一次**实练把整段作为连续片段走过：段内无喊停，且逐步对得上小节 ID 与各层反复段编号、遍次（用 `occurrence_id` 精确匹配，不是只看小节号）。通过后附上实练号 |
+| 不能拼算 | 匹配只在单次实练的步序列内做连续子串查找（`domain.find_contiguous_sublist`），两次实练各走一半不会拼出跑通 |
+| 同一时点判定 | `GET /scores/{id}/legato-checklist` 在单个只读快照事务内读取当前谱、全部圈段与全部实练；改谱、补记喊停与查询交错时，整份清单按同一时点判断 |
+
+清单每项状态：`passed`（含 `matched_run.run_number`）/ `needs_practice` / `needs_reselect`（含原因）。
+实练可以登记在旧版本上：只要那次走过的 `occurrence_id` 在当前谱里仍存在且连续覆盖该段，旧实练依然算数（位置后移不影响身份匹配）。
+
 ### 经过的身份（关键设计）
 
 ```text
@@ -59,6 +78,12 @@ REHEARSAL_DB=./rehearsal.db uvicorn app.main:app --reload
 | GET | `/scores/{id}/annotations` | 当前批注（含所在经过） |
 | GET | `/scores/{id}/annotations/removed` | 已删经过的批注台账 |
 | GET | `/scores/{id}/submissions` | 提交审计 |
+| POST | `/scores/{id}/legato-segments` | 按当前谱圈定连奏段（首尾步号） |
+| GET | `/scores/{id}/legato-segments` | 已圈定的连奏段 |
+| POST | `/scores/{id}/practice-runs` | 登记一次实练（版本、首尾步号、可选喊停步） |
+| GET | `/scores/{id}/practice-runs` | 实练记录 |
+| PATCH | `/scores/{id}/practice-runs/{run_id}` | 事后补记/清除喊停步 |
+| GET | `/scores/{id}/legato-checklist` | 连奏清单：跑通/待补练/待重选（同一时点判定） |
 | POST | `/demo/reset` | 重建演示数据 |
 
 ### 提交示例（指挥拿着旧顺序）
@@ -83,11 +108,12 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-实测：**39 passed**（`tests/test_api.py`），覆盖嵌套展开、外段重来内段归 1、遍历/相同/三层嵌套拒绝、批注随行、删除台账、旧顺序提交、版本快照、审计等。
+实测：**60 passed**（`tests/test_api.py` 39 个 + `tests/test_legato.py` 21 个），覆盖嵌套展开、外段重来内段归 1、遍历/相同/三层嵌套拒绝、批注随行、删除台账、旧顺序提交、版本快照、审计，以及连奏圈段、实练登记与喊停补记、连续匹配不拼算、逐步 occurrence 校验、改谱后待重选、改谱与喊停交错时的同时点清单等。
 
 ## 未完成 / 说明
 
-- 当前环境无 Docker daemon，`docker compose up` 未实际跑过；`docker compose config` 校验通过，Dockerfile 与 compose 文件已就绪。镜像构建和 `/docs` 演示在具备 Docker 的机器上执行。
-- 并发控制依赖 SQLite `BEGIN IMMEDIATE` + `busy_timeout`，单进程演示足够；未做多副本写扩展。
+- 当前环境无 Docker daemon，`docker compose up` 未实际跑过；`docker-compose.yml` YAML 与 `Dockerfile` 已就绪，依赖安装、`pytest` 全绿，并已用 `uvicorn` 实机启动验证 `/health`、`/docs`（HTTP 200）与全部新接口。镜像构建和容器内 `/docs` 演示在具备 Docker 的机器上执行。
+- 并发控制依赖 SQLite `BEGIN IMMEDIATE`（写）+ 只读快照事务（清单）与 `busy_timeout`，单进程演示足够；未做多副本写扩展。
 - 批注只有纯文本，没有富文本、作者/权限模型。
 - 未提供前端页面（仅 Swagger UI）。
+- 待重选的连奏段目前只标记原因，不提供"重圈"专用接口；可新建一条连奏段替代旧段（旧段保留在清单中继续显示为待重选）。

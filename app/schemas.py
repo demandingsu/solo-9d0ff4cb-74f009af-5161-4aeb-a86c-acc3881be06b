@@ -181,3 +181,76 @@ class RescoreOut(BaseModel):
 class ErrorBody(BaseModel):
     detail: Any
     errors: list[dict[str, Any]] | None = None
+
+
+# ------------------------------------------------------------- legato practice
+
+
+class LegatoSegmentIn(BaseModel):
+    start_step: int = Field(
+        ge=1,
+        description="连奏段首步，在当前谱版本展开顺序中的步号（1 起）",
+    )
+    end_step: int = Field(
+        ge=1,
+        description="连奏段尾步，在当前谱版本展开顺序中的步号（1 起，含本步）",
+    )
+    note: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def _order_ok(self) -> "LegatoSegmentIn":
+        if self.start_step > self.end_step:
+            raise ValueError("start_step 不能晚于 end_step（首尾倒置）")
+        return self
+
+
+class LegatoSegmentOut(BaseModel):
+    id: str
+    score_id: str
+    revision: int
+    start_step: int
+    end_step: int
+    start_occurrence_id: str
+    end_occurrence_id: str
+    note: str | None = None
+    created_at: str
+
+
+class PracticeRunIn(BaseModel):
+    revision: int = Field(
+        ge=1,
+        description="本次实练实际使用的谱版本",
+    )
+    first_step: int = Field(ge=1, description="实际走过的首步步号（1 起）")
+    last_step: int = Field(ge=1, description="实际走过的尾步步号（1 起，含本步）")
+    stop_after_step: int | None = Field(
+        default=None,
+        ge=1,
+        description="可事后补记：在哪一步之后喊停；不填表示全程未喊停",
+    )
+    note: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def _order_ok(self) -> "PracticeRunIn":
+        if self.first_step > self.last_step:
+            raise ValueError("first_step 不能晚于 last_step")
+        return self
+
+
+class PracticeRunStopIn(BaseModel):
+    stop_after_step: int | None = Field(
+        description="在哪一步之后喊停；传 null 清除喊停记录，视为全程未喊停"
+    )
+
+
+class PracticeRunOut(BaseModel):
+    id: str
+    score_id: str
+    run_number: int
+    revision: int
+    first_step: int
+    last_step: int
+    stop_after_step: int | None = None
+    note: str | None = None
+    created_at: str
+    updated_at: str

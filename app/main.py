@@ -13,7 +13,12 @@ from . import db
 from .domain import ScoreValidationError, normalize_definition
 from .schemas import (
     AnnotationBatchIn,
+    LegatoSegmentIn,
+    LegatoSegmentOut,
     PerformanceOut,
+    PracticeRunIn,
+    PracticeRunOut,
+    PracticeRunStopIn,
     RescoreOut,
     ScoreIn,
     ScoreOut,
@@ -43,9 +48,14 @@ app = FastAPI(
         "规则：每段 1～4 遍；最多两层嵌套；区间不得交叉或相同；"
         "外段重来时内段从第一遍走起。改遍数后，保留下来的经过带着原批注一起移动，"
         "被删去的经过的批注单独列出，改回遍数也不会自动挂回。"
-        "提交批注时以写入时的谱为准，同一次经过还存在就收下，否则退回。"
+        "提交批注时以写入时的谱为准，同一次经过还存在就收下，否则退回。\n\n"
+        "连奏补练：指挥按当前谱版本与首尾步号圈定连奏段；每次实练登记实际用的"
+        "谱版本和走过的首尾步号，喊停步可事后补记。清单按当前谱找回原来圈定的"
+        "首尾经过，找不到任一端或前后倒置标为待重选；其余各段须由同一次实练"
+        "从头到尾连续走过（段内无喊停、逐步对得上小节 ID 与各层反复段遍次）"
+        "才算跑通，两次实练不能拼算。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -178,6 +188,128 @@ def submit_annotations(
 def read_submissions(score_id: str, db_path: Path = Depends(db_dependency)):
     _score_or_404(score_id, db_path)
     return db.get_submissions(db_path, score_id)
+
+
+# ------------------------------------------------------------ legato practice
+
+
+@app.post(
+    "/scores/{score_id}/legato-segments",
+    response_model=LegatoSegmentOut,
+    status_code=201,
+    tags=["legato"],
+)
+def create_legato_segment(
+    score_id: str,
+    payload: LegatoSegmentIn,
+    db_path: Path = Depends(db_dependency),
+):
+    """按当前谱版本与首尾展开步号圈定要连奏的段。"""
+
+    _score_or_404(score_id, db_path)
+    try:
+        return db.create_legato_segment(
+            db_path,
+            score_id,
+            payload.start_step,
+            payload.end_step,
+            payload.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.get(
+    "/scores/{score_id}/legato-segments",
+    tags=["legato"],
+)
+def read_legato_segments(
+    score_id: str, db_path: Path = Depends(db_dependency)
+):
+    _score_or_404(score_id, db_path)
+    return db.list_legato_segments(db_path, score_id)
+
+
+@app.post(
+    "/scores/{score_id}/practice-runs",
+    response_model=PracticeRunOut,
+    status_code=201,
+    tags=["legato"],
+)
+def create_practice_run(
+    score_id: str,
+    payload: PracticeRunIn,
+    db_path: Path = Depends(db_dependency),
+):
+    """登记一次实练：实际用的谱版本与走过的首尾步号，喊停步可先不填。"""
+
+    _score_or_404(score_id, db_path)
+    try:
+        return db.create_practice_run(
+            db_path,
+            score_id,
+            revision=payload.revision,
+            first_step=payload.first_step,
+            last_step=payload.last_step,
+            note=payload.note,
+            stop_after_step=payload.stop_after_step,
+        )
+    except KeyError:
+        raise HTTPException(
+            status_code=404, detail=f"版本 {payload.revision} 不存在"
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.get(
+    "/scores/{score_id}/practice-runs",
+    tags=["legato"],
+)
+def read_practice_runs(
+    score_id: str, db_path: Path = Depends(db_dependency)
+):
+    _score_or_404(score_id, db_path)
+    return db.list_practice_runs(db_path, score_id)
+
+
+@app.patch(
+    "/scores/{score_id}/practice-runs/{run_id}",
+    response_model=PracticeRunOut,
+    tags=["legato"],
+)
+def update_practice_run_stop(
+    score_id: str,
+    run_id: str,
+    payload: PracticeRunStopIn,
+    db_path: Path = Depends(db_dependency),
+):
+    """事后补记（或清除）在哪一步之后喊停。"""
+
+    _score_or_404(score_id, db_path)
+    try:
+        return db.update_practice_run_stop(
+            db_path, score_id, run_id, payload.stop_after_step
+        )
+    except KeyError:
+        raise HTTPException(
+            status_code=404, detail=f"实练 {run_id} 不存在"
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.get(
+    "/scores/{score_id}/legato-checklist",
+    tags=["legato"],
+)
+def read_legato_checklist(
+    score_id: str, db_path: Path = Depends(db_dependency)
+):
+    """整份清单按同一时点的当前谱与全部实练记录判定跑通/待补练/待重选。"""
+
+    _score_or_404(score_id, db_path)
+    return db.legato_checklist(db_path, score_id)
 
 
 @app.post("/demo/reset", tags=["meta"], status_code=201)
